@@ -696,6 +696,82 @@ Perintah kedua bersifat destruktif terhadap data praktikum. Gunakan hanya setela
 5. Rancang kebijakan retensi tujuh hari yang dapat dijalankan terjadwal tanpa mengunci tabel secara berlebihan.
 6. Jelaskan mengapa PostgreSQL sesuai untuk laboratorium ini, tetapi belum tentu tepat untuk telemetry berukuran sangat besar.
 
+### Jawaban Latihan Mandiri
+
+1. **Field `request_id` & query lintas service:**
+   Tambahkan `"request_id":"req-%s"` pada `printf` di `compose.yaml` untuk `generator-auth`, `generator-api`, dan `generator-worker`.
+   ```sql
+   SELECT time, tag, replace(data ->> 'container_name', '/', '') AS container_name, data ->> 'log' AS log_message
+   FROM logs.fluentbit
+   WHERE data ->> 'log' LIKE '%"request_id":"req-1"%'
+   ORDER BY time ASC;
+   ```
+
+2. **Parse JSON `data.log` & pengujian negatif:**
+   Buat `fluent-bit/parsers.conf` (mount ke `/fluent-bit/etc/parsers.conf:ro`):
+   ```ini
+   [PARSER]
+       Name   docker_json_log
+       Format json
+   ```
+   Tambahkan di `fluent-bit/fluent-bit.conf`:
+   ```ini
+   [SERVICE]
+       Parsers_File parsers.conf
+
+   [FILTER]
+       Name         parser
+       Match        docker.*
+       Key_Name     log
+       Parser       docker_json_log
+       Reserve_Data On
+       Preserve_Key On
+   ```
+   Pengujian negatif (log bukan JSON valid):
+   ```bash
+   docker run --rm --log-driver=fluentd --log-opt fluentd-address=127.0.0.1:24224 --log-opt tag=docker.negtest alpine:3.20 echo "BUKAN_JSON_VALID"
+   ```
+   Verifikasi dengan `SELECT tag, data FROM logs.fluentbit WHERE tag = 'docker.negtest';`: Fluent Bit tetap `Up`, record tersimpan dengan field `log` mentah tanpa memecah field JSON.
+
+3. **Canary token, filter redaction, & bukti di PostgreSQL:**
+   Sisipkan `"token":"TOK_CANARY_99999"` pada output generator. Tambahkan filter sebelum `[OUTPUT]` di `fluent-bit/fluent-bit.conf`:
+   ```ini
+   [FILTER]
+       Name      modify
+       Match     docker.*
+       Condition Key_value_matches log .*TOK_CANARY_.*
+       Set       log [REDACTED_BY_PIPELINE]
+   ```
+   *(Untuk redaksi parsial tanpa menimpa seluruh `log`, gunakan `[FILTER] lua` dengan `string.gsub`.)*
+   Bukti tidak mencapai PostgreSQL (hasil harus `0`):
+   ```sql
+   SELECT count(*) FROM logs.fluentbit WHERE data::text LIKE '%TOK_CANARY_%';
+   ```
+
+4. **Perbandingan jumlah event (Generator vs Fluent Bit vs PostgreSQL):**
+   - **Generator:** 3 service × 20 event = 60 event.
+   - **Fluent Bit:** cek metrik input (`fluentbit_input_records_total`) via `curl -fsS http://127.0.0.1:2020/api/v1/metrics`.
+   - **PostgreSQL:** `SELECT tag, count(*) FROM logs.fluentbit GROUP BY tag;`.
+   - **Penjelasan selisih:**
+     - *DB < Generator:* startup race / `fluentd-async: "true"` menjatuhkan log saat collector belum siap, atau event masih berada di buffer filesystem sebelum flush.
+     - *DB > Generator:* perilaku *at-least-once* saat retry ketika koneksi PostgreSQL terputus/lambat sehingga memicu duplikasi.
+
+5. **Kebijakan retensi 7 hari tanpa table lock berlebih:**
+   Jalankan batch delete kecil secara terjadwal (mis. cron/pg_cron) agar tidak mengunci tabel:
+   ```sql
+   DELETE FROM logs.fluentbit
+   WHERE ctid IN (
+       SELECT ctid FROM logs.fluentbit
+       WHERE time < CURRENT_TIMESTAMP - INTERVAL '7 days'
+       LIMIT 5000
+   );
+   ```
+   Ulangi hingga 0 baris terhapus, lalu jalankan `VACUUM (ANALYZE) logs.fluentbit;` (hindari `VACUUM FULL`). Pada beban besar, gunakan table partitioning harian (`PARTITION BY RANGE (time)`) lalu `DROP TABLE` partisi lama.
+
+6. **Kesesuaian PostgreSQL untuk lab vs telemetry skala sangat besar:**
+   - **Sesuai untuk lab:** setup ringan, query SQL/JSONB familiar, indeks B-Tree dan GIN memadai untuk ribuan baris.
+   - **Kurang tepat untuk skala sangat besar:** overhead write tinggi (WAL, MVCC, pembaruan indeks GIN per baris), rasio kompresi JSONB lebih boros dibanding storage kolumnar/log khusus (Loki, ClickHouse, OpenSearch), serta butuh manajemen partisi dan `VACUUM` intensif.
+
 ## Rujukan Utama
 
 1. [Fluent Bit — PostgreSQL output](https://docs.fluentbit.io/manual/data-pipeline/outputs/postgresql).

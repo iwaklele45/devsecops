@@ -1119,6 +1119,93 @@ Perintah kedua bersifat destruktif terhadap evidence. Ekspor data atau dashboard
 6. Hubungkan kenaikan CPU container dengan log Bab 6 pada rentang waktu yang sama dan jelaskan apakah korelasi tersebut cukup untuk menyatakan sebab-akibat.
 7. Rancang SLI dan SLO sederhana untuk service aplikasi; jelaskan mengapa CPU tidak dapat menjadi pengganti langsung untuk availability pengguna.
 
+### Jawaban Latihan Mandiri
+
+1. **Estimasi CPU host tanpa vs dengan recording rule & biaya query:**
+   - Tanpa rule: `(1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))) * 100`
+   - Dengan rule: `instance:node_cpu_utilisation:ratio_rate5m * 100`
+   - **Hasil & biaya:** nilai hasil identik bila interval evaluasi selaras. Tanpa rule, Prometheus menghitung `rate()` atas seluruh core CPU setiap refresh dashboard; dengan rule, agregasi dihitung sekali tiap `15s` dan disimpan sebagai 1 time series sehingga query dashboard jauh lebih cepat dan hemat CPU.
+
+2. **Dampak `scrape_interval` `5s` dan `30s`:**
+   Periksa jumlah sampel dengan `count_over_time(up[5m])` atau `/api/v1/status/tsdb`.
+   - **`5s`:** ~12 sampel/menit (3× lebih banyak dari `15s`); penggunaan storage TSDB dan CPU scrape meningkat ~3×, tetapi mampu menangkap spike singkat (10–15 detik).
+   - **`30s`:** ~2 sampel/menit (0.5× dari `15s`); hemat storage dan CPU, tetapi spike singkat <30 detik berisiko terlewat atau teredam oleh rata-rata `rate()`.
+
+3. **Alert filesystem < 10% & unit test `promtool`:**
+   Tambahkan pada `prometheus/rules/alert-rules.yml`:
+   ```yaml
+         - alert: HostLowDiskSpace
+           expr: instance:node_filesystem_avail:ratio < 0.10
+           for: 5m
+           labels:
+             severity: warning
+             category: saturation
+           annotations:
+             summary: "Ruang disk {{ $labels.instance }} ({{ $labels.mountpoint }}) di bawah 10%"
+             description: "Tersisa {{ $value | humanizePercentage }}."
+   ```
+   Tambahkan pada `prometheus/tests/rules.test.yml`:
+   ```yaml
+         - series: 'instance:node_filesystem_avail:ratio{instance="node-exporter:9100",mountpoint="/"}'
+           values: '0.15 0.08 0.08 0.08 0.08 0.08 0.08'
+   ```
+   dan di `alert_rule_test`:
+   ```yaml
+         - eval_time: 6m
+           alertname: HostLowDiskSpace
+           exp_alerts:
+             - exp_labels:
+                 instance: node-exporter:9100
+                 mountpoint: "/"
+                 severity: warning
+                 category: saturation
+               exp_annotations:
+                 summary: "Ruang disk node-exporter:9100 (/) di bawah 10%"
+                 description: "Tersisa 8%."
+   ```
+   Verifikasi: `docker compose run --rm --no-deps --entrypoint /bin/promtool prometheus test rules /etc/prometheus/tests/rules.test.yml`.
+
+4. **Label cAdvisor cardinality tertinggi & retensi label:**
+   Periksa di `/tsdb-status` (*Top 10 label names with highest value count*).
+   - **Cardinality tertinggi:** `id` (path cgroup + hash container yang berubah tiap recreate), `name`, dan `container_label_*`.
+   - **Pertahankan di metric:** `name` / label service Compose yang stabil untuk agregasi dashboard/alert.
+   - **Pindahkan ke log / drop:** `id` (hash container) dan metadata build/commit dinamis di `container_label_*` karena memicu *cardinality explosion* di TSDB.
+
+5. **Panel network receive/transmit pada `grafana/dashboards/bab-7-overview.json`:**
+   Tambahkan panel berikut ke array `panels`:
+   ```json
+   {
+     "datasource": { "type": "prometheus", "uid": "prometheus-bab7" },
+     "fieldConfig": { "defaults": { "min": 0, "unit": "Bps" }, "overrides": [] },
+     "gridPos": { "h": 8, "w": 24, "x": 0, "y": 17 },
+     "id": 6,
+     "targets": [
+       {
+         "expr": "rate(node_network_receive_bytes_total{device!~\"lo|veth.*|br-.*|docker0\"}[5m])",
+         "legendFormat": "RX {{device}}",
+         "refId": "A"
+       },
+       {
+         "expr": "rate(node_network_transmit_bytes_total{device!~\"lo|veth.*|br-.*|docker0\"}[5m])",
+         "legendFormat": "TX {{device}}",
+         "refId": "B"
+       }
+     ],
+     "title": "Network Receive / Transmit",
+     "type": "timeseries"
+   }
+   ```
+   Validasi JSON: `python3 -m json.tool grafana/dashboards/bab-7-overview.json >/dev/null`.
+
+6. **Korelasi kenaikan CPU container dengan log Bab 6:**
+   Bandingkan di Grafana Explore (split view) pada rentang waktu yang sama antara `container:cpu_usage_cores:rate1m` dan query `SELECT time, tag, data ->> 'log' FROM logs.fluentbit WHERE $__timeFilter(time) ORDER BY time DESC;`.
+   **Apakah cukup untuk menyatakan sebab-akibat?** Tidak. Korelasi temporal hanya menunjukkan dua peristiwa terjadi bersamaan; keduanya bisa dipicu faktor ketiga (lonjakan traffic, cron job, noisy neighbor). Pembuktian kausalitas memerlukan isolasi variabel, profiling, atau distributed tracing.
+
+7. **Rancangan SLI/SLO & mengapa CPU ≠ availability pengguna:**
+   - **SLI Availability:** rasio respons HTTP non-5xx terhadap total request; **SLO:** ≥ 99.9% per 30 hari.
+   - **SLI Latency:** proporsi request dengan waktu respons < 300ms; **SLO:** ≥ 95%.
+   - **Alasan CPU bukan pengganti availability:** CPU bisa rendah (mis. 5%) saat aplikasi gagal melayani pengguna akibat deadlock, DB connection pool habis, DNS error, atau sertifikat kedaluwarsa; sebaliknya CPU tinggi (85%) tetap dapat sehat selama request sukses sesuai SLO.
+
 ## Rujukan Utama
 
 1. [Prometheus — Configuration](https://prometheus.io/docs/prometheus/latest/configuration/configuration/).
