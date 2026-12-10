@@ -60,9 +60,11 @@ services:
   cadvisor:
     image: ghcr.io/google/cadvisor:v0.60.5
     privileged: true
+    command:
+      - --containerd=/rootfs/run/containerd/containerd.sock
     volumes:
       - /:/rootfs:ro
-      - /var/run:/var/run:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
       - /sys:/sys:ro
       - /var/lib/docker:/var/lib/docker:ro
     networks:
